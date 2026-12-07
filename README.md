@@ -1,5 +1,7 @@
 # Expense++ — AI-Powered Expense Tracker
 
+**Live App**: https://expense-plus-plus.vercel.app
+
 Full-stack, production-ready personal finance and expense tracking web application built with **Next.js 16 (App Router)**, **TypeScript**, **Tailwind CSS v4**, **Prisma ORM + PostgreSQL**, **Better Auth**, **Vercel Blob**, **Recharts**, and **Gemini AI (Vercel AI SDK)**.
 
 ## Core Features
