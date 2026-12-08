@@ -9,6 +9,7 @@ import {
   Loader2,
   RefreshCw,
   RotateCw,
+  ScanLine,
   Sparkles,
   Upload,
 } from "lucide-react";
@@ -18,6 +19,10 @@ import { Button } from "@/components/ui/button";
 import { Input, Label, Select } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { PAYMENT_METHODS, formatCurrency } from "@/lib/format";
+import {
+  preprocessReceiptImage,
+  runClientReceiptOcr,
+} from "@/lib/receipt-ocr-client";
 import type { CategoryOption } from "@/components/transaction-modal";
 
 interface ScanBillModalProps {
@@ -62,12 +67,16 @@ export function ScanBillModal({
   onSaved,
 }: ScanBillModalProps) {
   const [mode, setMode] = useState<"camera" | "upload" | "statement">("upload");
-  const [step, setStep] = useState<"select" | "preview" | "review" | "statement_review">("select");
+  const [step, setStep] = useState<
+    "select" | "preview" | "review" | "statement_review"
+  >("select");
 
   // Camera state
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const [facingMode, setFacingMode] = useState<"environment" | "user">("environment");
+  const [facingMode, setFacingMode] = useState<"environment" | "user">(
+    "environment"
+  );
   const [cameraError, setCameraError] = useState<string | null>(null);
 
   // Image/file preview + crop/rotate state
@@ -78,6 +87,8 @@ export function ScanBillModal({
 
   // Processing & extraction state
   const [scanning, setScanning] = useState(false);
+  const [scanStage, setScanStage] = useState("");
+  const [scanEngine, setScanEngine] = useState<"ai" | "ocr" | "manual">("ocr");
   const [receiptUrl, setReceiptUrl] = useState<string | null>(null);
   const [extracted, setExtracted] = useState<ExtractedReceipt | null>(null);
 
@@ -112,6 +123,7 @@ export function ScanBillModal({
       setReceiptUrl(null);
       setCandidates([]);
       setCameraError(null);
+      setScanStage("");
     }
   }, [open]);
 
@@ -124,7 +136,9 @@ export function ScanBillModal({
     setCameraError(null);
 
     if (!navigator.mediaDevices?.getUserMedia) {
-      setCameraError("Camera API is not supported in this browser. Use Upload File instead.");
+      setCameraError(
+        "Camera API is not supported in this browser. Use Upload Receipt instead."
+      );
       return;
     }
 
@@ -192,72 +206,37 @@ export function ScanBillModal({
     );
   }
 
-  async function buildTransformedFile(): Promise<File | null> {
-    if (!selectedFile) return null;
-    if (!selectedFile.type.startsWith("image/") || (rotation === 0 && !trimEdges)) {
-      return selectedFile;
-    }
-
-    return new Promise((resolve) => {
-      const img = new Image();
-      img.onload = () => {
-        const rad = (rotation * Math.PI) / 180;
-        const swap = rotation % 180 !== 0;
-        const srcW = trimEdges ? img.width * 0.86 : img.width;
-        const srcH = trimEdges ? img.height * 0.86 : img.height;
-        const srcX = trimEdges ? img.width * 0.07 : 0;
-        const srcY = trimEdges ? img.height * 0.07 : 0;
-
-        const canvas = document.createElement("canvas");
-        canvas.width = swap ? srcH : srcW;
-        canvas.height = swap ? srcW : srcH;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) {
-          resolve(selectedFile);
-          return;
-        }
-        ctx.translate(canvas.width / 2, canvas.height / 2);
-        ctx.rotate(rad);
-        ctx.drawImage(
-          img,
-          srcX,
-          srcY,
-          srcW,
-          srcH,
-          -srcW / 2,
-          -srcH / 2,
-          srcW,
-          srcH
-        );
-        canvas.toBlob(
-          (blob) => {
-            if (!blob) {
-              resolve(selectedFile);
-              return;
-            }
-            resolve(
-              new File([blob], selectedFile.name, {
-                type: "image/jpeg",
-              })
-            );
-          },
-          "image/jpeg",
-          0.92
-        );
-      };
-      img.onerror = () => resolve(selectedFile);
-      img.src = previewUrl || "";
-    });
+  function matchExpenseCategory(suggestedName: string): string {
+    const expenseCats = categories.filter((c) => c.type === "expense");
+    const exact = expenseCats.find(
+      (c) => c.name.toLowerCase() === suggestedName.toLowerCase()
+    );
+    if (exact) return exact.id;
+    const partial = expenseCats.find((c) =>
+      c.name.toLowerCase().includes(suggestedName.toLowerCase().split(" ")[0])
+    );
+    if (partial) return partial.id;
+    return (
+      expenseCats.find((c) => c.name.toLowerCase().includes("other"))?.id || ""
+    );
   }
 
   async function submitScan() {
-    const fileToSend = await buildTransformedFile();
-    if (!fileToSend) return;
+    if (!selectedFile) return;
 
     setScanning(true);
     try {
+      setScanStage("Enhancing image contrast & resolution...");
+      const { ocrBlob, uploadFile } = await preprocessReceiptImage(
+        selectedFile,
+        rotation,
+        trimEdges
+      );
+
+      setScanStage("Uploading receipt & extracting fields...");
       const form = new FormData();
-      form.append("file", fileToSend);
+      form.append("file", uploadFile);
+
       const res = await fetch("/api/receipts/scan", {
         method: "POST",
         body: form,
@@ -268,24 +247,54 @@ export function ScanBillModal({
         return;
       }
 
-      if (data.warning) {
-        toast.info(data.warning);
+      let ext = data.extracted as ExtractedReceipt;
+      let usedEngine: "ai" | "ocr" | "manual" =
+        data.mode === "ai" ? "ai" : "manual";
+
+      // If server AI Vision was unavailable, run fast client-side Tesseract OCR with cached worker
+      if (data.mode !== "ai" && selectedFile.type.startsWith("image/")) {
+        try {
+          setScanStage("Running Smart Receipt OCR (auto-fill)...");
+          const ocrParsed = await runClientReceiptOcr(ocrBlob);
+          const matchedId = matchExpenseCategory(ocrParsed.suggestedCategory);
+          ext = {
+            merchant: ocrParsed.merchant,
+            date: ocrParsed.date,
+            totalAmount: ocrParsed.totalAmount,
+            tax: ocrParsed.tax,
+            currency: ocrParsed.currency || currency,
+            suggestedCategory: ocrParsed.suggestedCategory,
+            suggestedCategoryId: matchedId || null,
+            paymentMethod: ocrParsed.paymentMethod,
+            lineItems: ocrParsed.lineItems,
+            confidence: ocrParsed.confidence,
+          };
+          usedEngine = "ocr";
+        } catch (ocrErr) {
+          console.warn("[OCR Fallback] Client OCR failed:", ocrErr);
+          toast.info(
+            "Receipt saved securely. Auto-OCR could not read text — please review fields manually."
+          );
+        }
       }
 
-      const ext = data.extracted as ExtractedReceipt;
+      setScanEngine(usedEngine);
       setReceiptUrl(data.receiptUrl || null);
       setExtracted(ext);
       setMerchant(ext.merchant || "Scanned Receipt");
       setDate(ext.date || new Date().toISOString().slice(0, 10));
-      setAmount(ext.totalAmount ? String(ext.totalAmount) : "");
+      setAmount(ext.totalAmount > 0 ? String(ext.totalAmount) : "");
       setTax(ext.tax != null ? String(ext.tax) : "");
-      setCategoryId(ext.suggestedCategoryId || "");
+      setCategoryId(
+        ext.suggestedCategoryId || matchExpenseCategory(ext.suggestedCategory)
+      );
       setPaymentMethod(ext.paymentMethod || "UPI");
       setStep("review");
     } catch {
       toast.error("Failed to upload and scan receipt.");
     } finally {
       setScanning(false);
+      setScanStage("");
     }
   }
 
@@ -312,12 +321,16 @@ export function ScanBillModal({
           paymentMethod,
           notes:
             extracted?.lineItems && extracted.lineItems.length > 0
-              ? `Items: ${extracted.lineItems.map((i) => `${i.name} (${i.price})`).join(", ")}`
+              ? `Items: ${extracted.lineItems
+                  .map((i) => `${i.name} (${i.price})`)
+                  .join(", ")}`
               : tax
                 ? `Tax: ${tax}`
                 : null,
           receiptUrl,
-          receiptMetadata: extracted ? { ...extracted, tax: Number(tax) || 0 } : null,
+          receiptMetadata: extracted
+            ? { ...extracted, tax: Number(tax) || 0 }
+            : null,
           source: "receipt",
         }),
       });
@@ -343,6 +356,7 @@ export function ScanBillModal({
 
   async function handleStatementUpload(file: File) {
     setScanning(true);
+    setScanStage("Parsing statement & checking duplicates...");
     try {
       const form = new FormData();
       form.append("file", file);
@@ -361,6 +375,7 @@ export function ScanBillModal({
       toast.error("Failed to analyze bank statement");
     } finally {
       setScanning(false);
+      setScanStage("");
     }
   }
 
@@ -411,17 +426,35 @@ export function ScanBillModal({
     <Modal
       open={open}
       onClose={onClose}
-      title="Scan Bill or Bank Statement"
-      description="Capture a receipt via camera, upload an image/PDF, or import a statement with duplicate detection."
+      title="Smart Receipt & Statement Scanner"
+      description="Auto-fill merchant, amount, date, and category with AI Vision & enhanced OCR."
       maxWidthClass="max-w-2xl"
     >
+      {/* Gradient Scanner Banner */}
+      <div className="mb-4 rounded-2xl border border-primary/25 bg-gradient-to-r from-emerald-500/12 via-teal-500/10 to-indigo-500/10 px-4 py-3 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-xs">
+            <ScanLine className="h-4 w-4" />
+          </span>
+          <div>
+            <p className="text-xs font-semibold">Smart Receipt Scanner</p>
+            <p className="text-[11px] text-muted-foreground">
+              1600px contrast-enhanced OCR + private cloud storage
+            </p>
+          </div>
+        </div>
+        <Badge className="shrink-0">
+          <Sparkles className="h-3 w-3 mr-1" /> Auto-Fill OCR
+        </Badge>
+      </div>
+
       {step === "select" && (
         <div className="space-y-4">
           <div className="grid grid-cols-3 gap-2 rounded-xl bg-muted p-1">
             <button
               type="button"
               onClick={() => setMode("upload")}
-              className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold cursor-pointer ${
+              className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold cursor-pointer transition ${
                 mode === "upload" ? "bg-card shadow-xs" : "text-muted-foreground"
               }`}
             >
@@ -430,7 +463,7 @@ export function ScanBillModal({
             <button
               type="button"
               onClick={() => setMode("camera")}
-              className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold cursor-pointer ${
+              className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold cursor-pointer transition ${
                 mode === "camera" ? "bg-card shadow-xs" : "text-muted-foreground"
               }`}
             >
@@ -439,8 +472,10 @@ export function ScanBillModal({
             <button
               type="button"
               onClick={() => setMode("statement")}
-              className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold cursor-pointer ${
-                mode === "statement" ? "bg-card shadow-xs" : "text-muted-foreground"
+              className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold cursor-pointer transition ${
+                mode === "statement"
+                  ? "bg-card shadow-xs"
+                  : "text-muted-foreground"
               }`}
             >
               <FileSpreadsheet className="h-3.5 w-3.5" /> Statement
@@ -493,7 +528,7 @@ export function ScanBillModal({
                 const f = e.dataTransfer.files?.[0];
                 if (f) handleFileChosen(f);
               }}
-              className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-border p-10 text-center hover:border-primary/60 cursor-pointer transition bg-muted/30"
+              className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-primary/30 p-10 text-center hover:border-primary/70 cursor-pointer transition bg-gradient-to-b from-muted/30 to-muted/10"
             >
               <input
                 type="file"
@@ -511,17 +546,21 @@ export function ScanBillModal({
               {scanning ? (
                 <Loader2 className="h-8 w-8 animate-spin text-primary mb-2" />
               ) : (
-                <Upload className="h-8 w-8 text-primary mb-2" />
+                <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-primary/12 text-primary">
+                  <Upload className="h-6 w-6" />
+                </div>
               )}
               <p className="text-sm font-semibold">
-                {mode === "statement"
-                  ? "Drop bank statement (CSV or PDF) or click to browse"
-                  : "Drop receipt (JPG, PNG, WebP, PDF) or click to browse"}
+                {scanning
+                  ? scanStage || "Processing..."
+                  : mode === "statement"
+                    ? "Drop bank statement (CSV or PDF) or click to browse"
+                    : "Drop any bill, invoice, or receipt (JPG, PNG, WebP, PDF)"}
               </p>
               <p className="text-xs text-muted-foreground mt-1">
                 {mode === "statement"
                   ? "Multi-transaction extraction with automatic duplicate detection"
-                  : "Max 8 MB • Stored privately & encrypted"}
+                  : "Supports retail bills, fee receipts, GST invoices & restaurant tabs • Max 8 MB"}
               </p>
             </label>
           )}
@@ -530,7 +569,7 @@ export function ScanBillModal({
 
       {step === "preview" && (
         <div className="space-y-4">
-          <div className="overflow-hidden rounded-2xl border border-border bg-black/5 dark:bg-black/30 flex items-center justify-center min-h-[260px] max-h-[380px] p-4">
+          <div className="relative overflow-hidden rounded-2xl border border-border bg-black/5 dark:bg-black/30 flex items-center justify-center min-h-[260px] max-h-[380px] p-4">
             {previewUrl ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img
@@ -545,7 +584,18 @@ export function ScanBillModal({
               <div className="text-center space-y-1">
                 <FileSpreadsheet className="mx-auto h-10 w-10 text-primary" />
                 <p className="text-sm font-medium">{selectedFile?.name}</p>
-                <p className="text-xs text-muted-foreground">PDF ready for AI extraction</p>
+                <p className="text-xs text-muted-foreground">
+                  PDF ready for extraction
+                </p>
+              </div>
+            )}
+
+            {scanning && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center bg-background/80 backdrop-blur-xs gap-2 p-4 text-center">
+                <Loader2 className="h-7 w-7 animate-spin text-primary" />
+                <p className="text-xs font-semibold">
+                  {scanStage || "Extracting receipt details..."}
+                </p>
               </div>
             )}
           </div>
@@ -558,6 +608,7 @@ export function ScanBillModal({
                     type="button"
                     variant="outline"
                     size="sm"
+                    disabled={scanning}
                     onClick={() => setRotation((r) => (r + 90) % 360)}
                   >
                     <RotateCw className="h-3.5 w-3.5" /> Rotate
@@ -566,9 +617,11 @@ export function ScanBillModal({
                     type="button"
                     variant={trimEdges ? "default" : "outline"}
                     size="sm"
+                    disabled={scanning}
                     onClick={() => setTrimEdges((v) => !v)}
                   >
-                    <Crop className="h-3.5 w-3.5" /> {trimEdges ? "Cropped" : "Auto-Crop"}
+                    <Crop className="h-3.5 w-3.5" />{" "}
+                    {trimEdges ? "Cropped" : "Auto-Crop"}
                   </Button>
                 </>
               )}
@@ -576,6 +629,7 @@ export function ScanBillModal({
                 type="button"
                 variant="outline"
                 size="sm"
+                disabled={scanning}
                 onClick={() => {
                   setStep("select");
                   setSelectedFile(null);
@@ -591,7 +645,7 @@ export function ScanBillModal({
               ) : (
                 <Sparkles className="h-4 w-4" />
               )}
-              Extract with AI
+              Scan & Auto-Fill
             </Button>
           </div>
         </div>
@@ -599,15 +653,48 @@ export function ScanBillModal({
 
       {step === "review" && (
         <form onSubmit={saveReviewedReceipt} className="space-y-4">
-          <div className="flex items-center justify-between rounded-xl border border-primary/25 bg-primary/10 px-3.5 py-2.5 text-xs">
-            <span className="flex items-center gap-1.5 font-medium text-primary">
-              <CheckCircle2 className="h-4 w-4" /> Review & confirm extracted receipt details
-            </span>
-            {extracted?.confidence != null && (
-              <Badge variant="outline">
-                Confidence {Math.round(extracted.confidence * 100)}%
-              </Badge>
-            )}
+          <div className="rounded-xl border border-primary/25 bg-primary/10 px-3.5 py-2.5 space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="flex items-center gap-1.5 font-semibold text-primary">
+                <CheckCircle2 className="h-4 w-4" />
+                {scanEngine === "ai"
+                  ? "Extracted via Gemini Vision"
+                  : scanEngine === "ocr"
+                    ? "Extracted via Smart OCR"
+                    : "Ready for Review"}
+              </span>
+              {extracted?.confidence != null && (
+                <Badge variant="outline">
+                  Confidence {Math.round(extracted.confidence * 100)}%
+                </Badge>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {merchant && (
+                <Badge variant="secondary" className="text-[11px]">
+                  <CheckCircle2 className="h-3 w-3 mr-1 text-emerald-500" />
+                  Merchant
+                </Badge>
+              )}
+              {Number(amount) > 0 && (
+                <Badge variant="secondary" className="text-[11px]">
+                  <CheckCircle2 className="h-3 w-3 mr-1 text-emerald-500" />
+                  Amount
+                </Badge>
+              )}
+              {date && (
+                <Badge variant="secondary" className="text-[11px]">
+                  <CheckCircle2 className="h-3 w-3 mr-1 text-emerald-500" />
+                  Date
+                </Badge>
+              )}
+              {categoryId && (
+                <Badge variant="secondary" className="text-[11px]">
+                  <CheckCircle2 className="h-3 w-3 mr-1 text-emerald-500" />
+                  Category
+                </Badge>
+              )}
+            </div>
           </div>
 
           <div className="grid gap-3 sm:grid-cols-2">
@@ -698,7 +785,10 @@ export function ScanBillModal({
                 {extracted.lineItems.map((item, idx) => (
                   <div key={idx} className="flex justify-between">
                     <span>
-                      {item.name} {item.quantity && item.quantity > 1 ? `×${item.quantity}` : ""}
+                      {item.name}{" "}
+                      {item.quantity && item.quantity > 1
+                        ? `×${item.quantity}`
+                        : ""}
                     </span>
                     <span className="font-mono tabular-nums">
                       {formatCurrency(item.price, currency)}
@@ -710,8 +800,12 @@ export function ScanBillModal({
           )}
 
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="outline" onClick={() => setStep("select")}>
-              Rescan
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setStep("select")}
+            >
+              <RefreshCw className="h-3.5 w-3.5" /> Re-scan
             </Button>
             <Button type="submit" disabled={saving}>
               {saving && <Loader2 className="h-4 w-4 animate-spin" />}
@@ -726,7 +820,10 @@ export function ScanBillModal({
           <div className="flex items-center justify-between text-xs">
             <span className="text-muted-foreground">
               Found <strong>{candidates.length}</strong> entries •{" "}
-              <strong>{candidates.filter((c) => c.isDuplicate).length}</strong> likely duplicates unchecked
+              <strong>
+                {candidates.filter((c) => c.isDuplicate).length}
+              </strong>{" "}
+              likely duplicates unchecked
             </span>
           </div>
           <div className="max-h-72 overflow-y-auto divide-y divide-border rounded-xl border border-border">
@@ -771,10 +868,18 @@ export function ScanBillModal({
             ))}
           </div>
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="outline" onClick={() => setStep("select")}>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setStep("select")}
+            >
               Back
             </Button>
-            <Button type="button" onClick={confirmStatementImport} disabled={saving}>
+            <Button
+              type="button"
+              onClick={confirmStatementImport}
+              disabled={saving}
+            >
               {saving && <Loader2 className="h-4 w-4 animate-spin" />}
               Import Selected ({candidates.filter((c) => c.selected).length})
             </Button>

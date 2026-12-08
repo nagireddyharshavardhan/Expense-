@@ -21,6 +21,7 @@ import {
   type SanitizedFinancialContext,
 } from "@/lib/ai/context";
 import { MockBankAdapter } from "@/lib/bank/providers/mock";
+import { parseReceiptText } from "@/lib/receipt-ocr";
 
 describe("Crypto helpers", () => {
   it("encrypts and decrypts bank access tokens round-trip", () => {
@@ -185,5 +186,76 @@ describe("AI fallback & Bank Mock Adapter", () => {
     expect(first.transactions.length).toBeGreaterThan(0);
     const second = await adapter.syncTransactions(exchanged.accessToken, first.nextCursor);
     expect(second.transactions.length).toBeGreaterThan(0);
+  });
+});
+
+describe("Smart Receipt OCR parser", () => {
+  it("parses college online fees receipt accurately", () => {
+    const raw = `
+SRI RAMAKRISHNA COLLEGE OF ARTS AND SCIENCE
+(AUTONOMOUS)
+COIMBATORE - 641006
+ONLINE FEES RECEIPT
+Name : MAHENDRAN B Bill No : SRCAS/20-21/26344
+Roll No : 19102025 Date : 06-Feb-2021
+Year : 2nd year
+Branch : BBA (CA) (Shift-1) 2019-2022
+S.No. PARTICULARS AMOUNT (Rs.)
+1 Semester Fee 23,800.00
+Bank Account TOTAL 23,800.00
+Rupees : Twenty Three Thousand Eight Hundred Only
+    `;
+    const parsed = parseReceiptText(raw);
+    expect(parsed.merchant).toContain("SRI RAMAKRISHNA COLLEGE");
+    expect(parsed.totalAmount).toBe(23800);
+    expect(parsed.date).toBe("2021-02-06");
+    expect(parsed.suggestedCategory).toBe("Education");
+  });
+
+  it("parses multi-column electronics invoice and ignores percentages & due date", () => {
+    const raw = `
+SAMPLE BILL
+Zetran Technologies Pvt., Ltd.,
+Bill Number : BIL-00160
+Bill Date : 11-06-2020
+Due Date : 11-07-2020
+Bill From
+Rakesh Enterprises
+Address: 2nd Floor, 12th Main Road, Mysore, Karnataka, 570001
+Phone : 7897897987
+GSTIN : 33AAQCS8566E1ZW
+ITEMS HSN QTY MRP RATE/ITEM DISCOUNT TAX AMOUNT
+Samsung A30 463182 1 ₹17,999 ₹16,999 ₹1000 0.00 ₹15,999
+5.88%
+Samsung Buds 463125 1 ₹12,999 ₹12,499 ₹500 0.00 ₹11,999
+4%
+Boat Rockers 510 682145 1 ₹2,499 ₹500 0.00 ₹1,499
+20%
+Taxable Amount : ₹ 29,497..0
+SGST@2.5 : ₹0.0
+CGST@2.5 : ₹ 0.0
+Subtotal : ₹29,497.0
+Discount : ₹ 2000.0
+Shipping Details : ₹ 499.0
+Balance Due : F 29996.0
+TOTAL AMOUNT F 29996.0
+Twenty nine thousand nine hundred and ninty six only
+Total amount in words
+    `;
+    const parsed = parseReceiptText(raw);
+    expect(parsed.merchant).toBe("Rakesh Enterprises");
+    expect(parsed.totalAmount).toBe(29996);
+    expect(parsed.date).toBe("2020-06-11");
+    expect(parsed.suggestedCategory).toBe("Shopping");
+  });
+
+  it("infers Food & Dining and Healthcare categories from OCR text", () => {
+    const food = parseReceiptText("Third Wave Coffee Roasters\nDate: 2026-12-01\nGrand Total Rs. 780.00");
+    expect(food.suggestedCategory).toBe("Food & Dining");
+    expect(food.totalAmount).toBe(780);
+
+    const med = parseReceiptText("Apollo Pharmacy\nDate: 05/12/2026\nTotal Amount: 1450.50");
+    expect(med.suggestedCategory).toBe("Healthcare");
+    expect(med.totalAmount).toBe(1450.5);
   });
 });

@@ -262,7 +262,7 @@ export function buildFallbackAssistantReply(
       );
 
     return {
-      text: `I prepared a ${isIncome ? "income" : "expense"} entry for **${title}** (${fmt(amount)}) under **${guessedCat?.name ?? "Uncategorized"}** on ${dateObj.toISOString().slice(0, 10)}. Click **Confirm & Save** below to record it.\n\n*Informational only — not professional financial advice.*`,
+      text: `I prepared ${isIncome ? "an income" : "an expense"} entry for **${title}** (${fmt(amount)}) under **${guessedCat?.name ?? "Uncategorized"}** on ${dateObj.toISOString().slice(0, 10)}. Click **Confirm & Save** below to record it.\n\n*Informational only — not professional financial advice.*`,
       proposedTransaction: {
         title,
         amount,

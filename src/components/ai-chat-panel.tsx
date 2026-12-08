@@ -26,6 +26,23 @@ interface ProposedTx {
   paymentMethod: string;
 }
 
+function renderFormattedInline(text: string): React.ReactNode[] {
+  const tokens = text.split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g);
+  return tokens.map((token, idx) => {
+    if (token.startsWith("**") && token.endsWith("**") && token.length > 4) {
+      return <strong key={idx}>{token.slice(2, -2)}</strong>;
+    }
+    if (token.startsWith("*") && token.endsWith("*") && token.length > 2) {
+      return (
+        <em key={idx} className="opacity-80">
+          {token.slice(1, -1)}
+        </em>
+      );
+    }
+    return <React.Fragment key={idx}>{token}</React.Fragment>;
+  });
+}
+
 const QUICK_PROMPTS = [
   "Why did I spend more this month?",
   "Compare my spending by category",
@@ -211,7 +228,7 @@ export function AiChatPanel({
                 if (part.type === "text") {
                   return (
                     <div key={idx} className="whitespace-pre-wrap">
-                      {part.text}
+                      {renderFormattedInline(part.text)}
                     </div>
                   );
                 }
