@@ -1,0 +1,106 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  // Prisma Postgres via Vercel Marketplace
+  // url uses pooled connection (DATABASE_URL_POOLED) for serverless functions
+  // directUrl uses direct connection (DATABASE_URL) for migrations and schema operations
+  provider  = "postgresql"
+  url       = env("DATABASE_URL_POOLED")
+  directUrl = env("DATABASE_URL")
+}
+
+enum TransactionType {
+  EXPENSE
+  INCOME
+}
+
+model User {
+  id             String          @id @default(cuid())
+  email          String          @unique
+  name           String
+  passwordHash   String
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+  categories     Category[]
+  transactions   Transaction[]
+  monthlyBudgets MonthlyBudget[]
+}
+
+model Category {
+  id              String           @id @default(cuid())
+  userId          String
+  user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name            String
+  type            TransactionType
+  color           String
+  icon            String
+  // Stored in minor currency units (paise/cents) to avoid floating-point drift
+  monthlyBudget   Int?
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+  transactions    Transaction[]
+  categoryBudgets CategoryBudget[]
+
+  @@unique([userId, name, type])
+  @@index([userId])
+  @@index([type])
+}
+
+model Transaction {
+  id            String          @id @default(cuid())
+  userId        String
+  user          User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type          TransactionType
+  // Stored as integer minor units (e.g. paise/cents: ₹150.50 = 15050)
+  amount        Int
+  currency      String          @default("INR")
+  categoryId    String
+  category      Category        @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  paymentMethod String
+  title         String
+  notes         String?
+  receiptImage  String?
+  date          DateTime
+  isRecurring   Boolean         @default(false)
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+
+  @@index([userId])
+  @@index([date])
+  @@index([type])
+  @@index([categoryId])
+  @@index([paymentMethod])
+}
+
+model MonthlyBudget {
+  id              String           @id @default(cuid())
+  userId          String
+  user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // Format: YYYY-MM (e.g. "2026-11")
+  month           String
+  // Stored in minor currency units (paise/cents)
+  totalBudget     Int
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+  categoryBudgets CategoryBudget[]
+
+  @@unique([userId, month])
+  @@index([userId])
+}
+
+model CategoryBudget {
+  id              String        @id @default(cuid())
+  monthlyBudgetId String
+  monthlyBudget   MonthlyBudget @relation(fields: [monthlyBudgetId], references: [id], onDelete: Cascade)
+  categoryId      String
+  category        Category      @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  // Stored in minor currency units (paise/cents)
+  limitAmount     Int
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@unique([monthlyBudgetId, categoryId])
+  @@index([categoryId])
+}
